@@ -12,7 +12,7 @@ skopeo copy --format oci "docker-daemon:$LOCAL_IMAGE" "dir:$work/image"
 digest="sha256:$(sha256sum "$work/image/manifest.json" | cut -d ' ' -f1)"
 
 printf '%s' "$GH_TOKEN" | skopeo login --authfile "$work/auth.json" \
-  --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+  --username "$GITHUB_ACTOR" --password-stdin "${IMAGE%%/*}"
 skopeo copy --preserve-digests --dest-authfile "$work/auth.json" \
   "dir:$work/image" "docker://$IMAGE@$digest"
 printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"

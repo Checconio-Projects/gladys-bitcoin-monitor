@@ -158,7 +158,7 @@ The three `GLADYS_*` values are the current environment contract of the official
 
 ```bash
 BITCOIN_MANIFEST="$(jq -c . gladys-assistant-integration.json)"
-docker buildx build --builder default --platform "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" --pull --no-cache --load \
+docker buildx build --builder default --platform "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" --pull --no-cache --load --provenance=false --sbom=false \
   --build-arg "GLADYS_INTEGRATION_MANIFEST=${BITCOIN_MANIFEST}" \
   -t bitcoin-monitor:test .
 docker run --rm --read-only --user 1000:1000 \
@@ -177,7 +177,7 @@ $bitcoinManifest = Get-Content gladys-assistant-integration.json -Raw |
   ConvertFrom-Json |
   ConvertTo-Json -Compress -Depth 100
 $platform = docker version --format '{{.Server.Os}}/{{.Server.Arch}}'
-docker buildx build --builder default --platform $platform --pull --no-cache --load `
+docker buildx build --builder default --platform $platform --pull --no-cache --load --provenance=false --sbom=false `
   --build-arg "GLADYS_INTEGRATION_MANIFEST=$bitcoinManifest" `
   -t bitcoin-monitor:test .
 ```
@@ -211,7 +211,7 @@ the smoke test. For example, on Linux AMD64:
 ```bash
 image="bitcoin-monitor-ci:local-$"
 trap 'docker image rm "$image"' EXIT
-docker buildx build --builder default --platform linux/amd64 --pull --no-cache --load \
+docker buildx build --builder default --platform linux/amd64 --pull --no-cache --load --provenance=false --sbom=false \
   --build-arg "GLADYS_INTEGRATION_MANIFEST=$(jq -c . gladys-assistant-integration.json)" \
   --tag "$image" .
 node scripts/docker-smoke.mjs "$image" linux/amd64
@@ -313,13 +313,113 @@ and cleanup, the npm suite, lint, formatting, and a native AMD64 build and
 smoke test. The previous PR workflow took 75 seconds elapsed and 110 seconds
 across its jobs in [run 47787807209](https://github.com/Checconio-Projects/gladys-bitcoin-monitor/actions/runs/47787807209).
 The migrated workflow has no comparable run yet. Its first internal PR is
-needed to verify ARM64 and successful GitHub step results. Registry writes
-were simulated during migration verification.
+needed to verify the native ARM64 application build and GitHub step results.
+A disposable TLS registry verified both Skopeo digest-only uploads and the
+two-platform index assembled by the publication script with minimal fixtures
+and with the published AMD64 and ARM64 images pulled from the old package.
+The test version and `latest` returned identical index digests, and Skopeo
+preserved that digest when copying the index to a separate bootstrap path.
+This verification used no GHCR writes.
 
 For Gladys catalog publication, rerun
 `npx github:GladysAssistant/integration-store .` once the stable image is
 available. Check the decentralized-store index and its `rejected.json` if
 the integration is absent.
+
+### Initialize the GHCR package
+
+The release pipeline requires anonymous access to the destination before it
+stages either architecture. A GHCR 403 can mean that the package is private
+or that it has not been created. An organization package admin should first
+check **Checconio-Projects → Packages** for `gladys-bitcoin-monitor`.
+
+1. If the package exists, open **Package settings**, confirm the connected
+   repository is `Checconio-Projects/gladys-bitcoin-monitor`, and grant that
+   repository **Write** under **Manage Actions access** if it does not already
+   have inherited write access. Repository linking and Actions access are
+   separate settings.
+2. If the package is absent, confirm the organization allows this repository
+   to create container packages. A package admin can use the one-time workflow
+   below to seed the new namespace with a reviewed image from the existing
+   public package. GHCR creates the package as private. This provisioning
+   workflow is separate from CI, uses only its own `GITHUB_TOKEN`, and writes
+   only the `bootstrap` tag. Add it temporarily as
+   `.github/workflows/initialize-ghcr.yml` to the default branch after review.
+   Dispatch it on `main` with the verified index digest of an image already
+   approved for public use. Resolve that digest with `docker buildx imagetools
+inspect` on the chosen image tag. Return to step 1 once the package appears.
+3. In the **new** package's **Package settings → Danger Zone**, select
+   **Change visibility → Public** and confirm manually if the package is
+   private and public visibility has been approved. Keep the existing
+   `checconio` package and its settings intact.
+4. Verify the destination from a clean environment without registry
+   credentials. The command below must return successfully. Rerun CI for the
+   current `main` commit if it stopped at the public-access check. After a
+   successful `dev` publication, remove the temporary workflow and, if used,
+   delete only the `bootstrap` package version from the new package after
+   confirming it holds no `dev`, `latest`, or release tag.
+
+```bash
+skopeo list-tags docker://ghcr.io/checconio-projects/gladys-bitcoin-monitor
+```
+
+[GHCR first-publish behavior](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+and [package visibility and Actions access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-package-s-access-control-and-visibility).
+
+<details>
+<summary>One-time workflow for a package that does not exist</summary>
+
+```yaml
+name: Initialize GHCR package
+"on":
+  workflow_dispatch:
+    inputs:
+      seed_digest:
+        description: Reviewed public AMD64/ARM64 index digest from the old package
+        required: true
+        type: string
+
+permissions:
+  packages: write
+
+jobs:
+  initialize:
+    if: github.repository == 'Checconio-Projects/gladys-bitcoin-monitor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: ghcr-gladys-bitcoin-monitor
+      queue: max
+    steps:
+      - name: Create the bootstrap version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_DIGEST: ${{ inputs.seed_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$SEED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          source="docker://ghcr.io/checconio/gladys-bitcoin-monitor@$SEED_DIGEST"
+          destination="docker://ghcr.io/checconio-projects/gladys-bitcoin-monitor:bootstrap"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/bitcoin-bootstrap.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          skopeo inspect --raw "$source" | jq -e '
+            [.manifests[] | select(.platform.os == "linux") | .platform.architecture]
+            | sort == ["amd64","arm64"]
+          ' >/dev/null
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$work/auth.json" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          skopeo copy --all --preserve-digests --dest-authfile "$work/auth.json" \
+            "$source" "$destination"
+```
+
+</details>
 
 ## Privacy and security
 

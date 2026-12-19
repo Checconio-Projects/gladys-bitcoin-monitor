@@ -23,7 +23,7 @@ test "$(git rev-parse HEAD)" = "$REVISION"
 
 umask 077
 auth="$(printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" | base64 -w0)"
-jq -n --arg auth "$auth" '{auths: {"ghcr.io": {auth: $auth}}}' > "$DOCKER_CONFIG/config.json"
+jq -n --arg registry "${IMAGE%%/*}" --arg auth "$auth" '{auths: {($registry): {auth: $auth}}}' > "$DOCKER_CONFIG/config.json"
 unset auth
 sources=("$IMAGE@$AMD64" "$IMAGE@$ARM64")
 

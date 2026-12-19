@@ -89,7 +89,7 @@ jobs:
             jq -er .token)" ||
             ! curl --fail --silent --show-error --output /dev/null \
               --header "Authorization: Bearer $token" "https://ghcr.io/v2/$repository/tags/list?n=1"; then
-            echo "::error::The configured GHCR package is not anonymously readable. Verify its public availability and repository access before publication."
+            echo "::error::The configured GHCR package is not anonymously readable. Follow README.md#initialize-the-ghcr-package to verify public visibility and Actions write access."
             exit 1
           fi
 
