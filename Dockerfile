@@ -13,7 +13,8 @@ COPY index.js ./
 COPY src ./src
 COPY gladys-assistant-integration.json ./
 
-RUN node -e 'const fs = require("node:fs"); const file = JSON.parse(fs.readFileSync("gladys-assistant-integration.json", "utf8")); const label = JSON.parse(process.argv[1]); if (JSON.stringify(file) !== JSON.stringify(label)) throw new Error("The embedded Gladys manifest does not match the manifest file");' "$GLADYS_INTEGRATION_MANIFEST"
+COPY scripts/verify-docker-manifest.mjs ./
+RUN node verify-docker-manifest.mjs "$GLADYS_INTEGRATION_MANIFEST"
 
 LABEL io.gladysassistant.manifest="$GLADYS_INTEGRATION_MANIFEST"
 

@@ -1,98 +1,96 @@
-name: Build and publish image
-
-on:
-  push:
-    tags: ["*.*.*"]
-  workflow_dispatch:
-    inputs:
-      image-tag:
-        description: Image tag (defaults to the branch name)
-        required: false
-        default: ""
+name: Native image
+"on":
   workflow_call:
     inputs:
-      version:
-        description: Released version (for example 1.0.1)
-        required: true
+      sha:
         type: string
+        required: true
+      version:
+        type: string
+        required: true
+      validate:
+        type: boolean
+        required: true
+      stage:
+        type: boolean
+        default: false
+    outputs:
+      amd64:
+        value: ${{ jobs.native.outputs.amd64 }}
+      arm64:
+        value: ${{ jobs.native.outputs.arm64 }}
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  native:
+    name: Native smoke (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     env:
-      DOCKER_BUILD_RECORD_RETENTION_DAYS: "1"
-    permissions:
-      contents: read
-      packages: write
+      PLATFORM: linux/${{ matrix.arch }}
+      LOCAL_IMAGE: bitcoin-monitor-ci:${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+      RESOURCE: bitcoin-monitor-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+      IMAGE: ghcr.io/checconio-projects/gladys-bitcoin-monitor
+      REVISION: ${{ inputs.sha }}
+      VERSION: ${{ inputs.version }}
+    outputs:
+      amd64: ${{ steps.stage-amd64.outputs.digest }}
+      arm64: ${{ steps.stage-arm64.outputs.digest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.version != '' && inputs.version || '' }}
-      - name: Derive image tags
-        id: meta
-        env:
-          INPUT_IMAGE_TAG: ${{ inputs.image-tag }}
-          INPUT_VERSION: ${{ inputs.version }}
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        if: inputs.validate
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+      - name: Build once on native Docker
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          release=true
-          if [ -n "$INPUT_VERSION" ]; then
-            version="$INPUT_VERSION"
-            tags="${image}:${INPUT_VERSION},${image}:latest"
-          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            release=false
-            version="${INPUT_IMAGE_TAG:-${GITHUB_REF_NAME//\//-}}"
-            if [ "$version" = "latest" ]; then
-              echo "::error::Manual builds cannot move latest"
-              exit 1
-            fi
-            tags="${image}:${version}"
-          else
-            version="$GITHUB_REF_NAME"
-            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Release tags must use the X.Y.Z format (for example 1.0.1)"
-              exit 1
-            fi
-            tags="${image}:${version},${image}:latest"
-          fi
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-      - name: Read Gladys manifest
-        id: manifest
-        run: echo "json=$(jq -c . gladys-assistant-integration.json)" >> "$GITHUB_OUTPUT"
-      - name: Validate released versions
-        if: steps.meta.outputs.release == 'true'
-        env:
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = "$PLATFORM"
+          docker buildx build --builder default --platform "$PLATFORM" --pull --no-cache --load \
+            --build-arg "GLADYS_INTEGRATION_MANIFEST=$(jq -c . gladys-assistant-integration.json)" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$LOCAL_IMAGE" .
+      - name: Run exact local image smoke
+        if: inputs.validate
+        run: node scripts/docker-smoke.mjs "$LOCAL_IMAGE" "$PLATFORM" "$RESOURCE"
+      - name: Prepare registry copy tool on hosted runner
+        if: inputs.stage
         run: |
-          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_VERSION}"
-          package_version="$(jq -r .version package.json)"
-          manifest_version="$(jq -r .version gladys-assistant-integration.json)"
-          manifest_image="$(jq -r .docker_image gladys-assistant-integration.json)"
-          if [ "$package_version" != "$RELEASE_VERSION" ] || \
-             [ "$manifest_version" != "$RELEASE_VERSION" ] || \
-             [ "$manifest_image" != "$expected_image" ]; then
-            echo "::error::Tag, package version, manifest version and docker_image must all match ${RELEASE_VERSION}"
-            exit 1
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
           fi
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push amd64 and arm64
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          build-args: |
-            GLADYS_INTEGRATION_MANIFEST=${{ steps.manifest.outputs.json }}
+      - name: Stage AMD64 by digest
+        id: stage-amd64
+        if: inputs.stage && matrix.arch == 'amd64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/ci/stage.sh
+      - name: Stage ARM64 by digest
+        id: stage-arm64
+        if: inputs.stage && matrix.arch == 'arm64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/ci/stage.sh
+      - name: Remove this job's Docker resources
+        if: always()
+        run: |
+          ids="$(docker ps -aq --filter "label=org.opencontainers.image.ci-run=$RESOURCE")"
+          while IFS= read -r id; do
+            if [[ -n "$id" ]]; then docker rm -fv "$id"; fi
+          done <<< "$ids"
+          if docker volume inspect "$RESOURCE" >/dev/null 2>&1; then docker volume rm "$RESOURCE"; fi
+          if docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then docker image rm "$LOCAL_IMAGE"; fi

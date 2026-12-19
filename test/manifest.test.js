@@ -45,6 +45,6 @@ test("keeps simulator inputs and release versions coherent in the manifest", asy
   assert.equal(manifest.version, packageJson.version);
   assert.equal(
     manifest.docker_image,
-    `ghcr.io/checconio/gladys-bitcoin-monitor:${manifest.version}`,
+    `ghcr.io/checconio-projects/gladys-bitcoin-monitor:${manifest.version}`,
   );
 });

@@ -134,7 +134,12 @@ npm run lint
 npm test
 ```
 
-GitHub Actions runs formatting, lint and the complete test suite (including all localized widget labels) on pull requests and pushes to `main`. It also checks that the Docker image builds with the embedded Gladys manifest, without publishing the image. Run these checks manually from **Actions → CI → Run workflow**. Test results are available in the job logs and as a JUnit artifact retained for one day, including when tests fail. A newer run cancels the previous run for the same pull request or branch.
+GitHub Actions validates internal pull requests to `main` when opened, updated
+or reopened. The PR must originate in this repository and neither its author
+nor its triggering identities may be Dependabot. Checks include CI policy
+tests, formatting, lint, npm tests and smoke tests on both native architectures.
+The JUnit report is retained for one day, including on test failure. A new
+event supersedes an obsolete run on the same PR.
 
 To connect the integration directly to a development Gladys instance:
 
@@ -153,7 +158,7 @@ The three `GLADYS_*` values are the current environment contract of the official
 
 ```bash
 BITCOIN_MANIFEST="$(jq -c . gladys-assistant-integration.json)"
-docker build \
+docker buildx build --builder default --platform "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" --pull --no-cache --load \
   --build-arg "GLADYS_INTEGRATION_MANIFEST=${BITCOIN_MANIFEST}" \
   -t bitcoin-monitor:test .
 docker run --rm --read-only --user 1000:1000 \
@@ -171,14 +176,15 @@ PowerShell equivalent for the build:
 $bitcoinManifest = Get-Content gladys-assistant-integration.json -Raw |
   ConvertFrom-Json |
   ConvertTo-Json -Compress -Depth 100
-docker build `
+$platform = docker version --format '{{.Server.Os}}/{{.Server.Arch}}'
+docker buildx build --builder default --platform $platform --pull --no-cache --load `
   --build-arg "GLADYS_INTEGRATION_MANIFEST=$bitcoinManifest" `
   -t bitcoin-monitor:test .
 ```
 
 The build fails if the manifest label differs from the manifest copied into the image. Gladys uses the `io.gladysassistant.manifest` label for development installation by image name and for targeted image lifecycle management.
 
-The release workflow publishes `linux/amd64` and `linux/arm64` images to GHCR.
+CI publishes `linux/amd64` and `linux/arm64` images to `ghcr.io/checconio-projects/gladys-bitcoin-monitor`.
 
 ### Node 24 security baseline and validation
 
@@ -199,17 +205,24 @@ The pinned Alpine image was built locally on linux/amd64 and the isolated
 Docker runtime checks passed. Docker Desktop initially returned HTTP 500 but
 subsequently completed the checks without a service restart.
 
-Run `node scripts/docker-smoke.mjs` on a working Docker host. CI runs this check:
-it builds the image, runs the test suite under Alpine, rejects a mismatched manifest, checks its label and default
-command, then runs network-isolated fixtures under the actual dumb-init
-entrypoint with UID 1000 and a read-only root filesystem. It verifies both
-SIGTERM and SIGINT, clean exit, and simulator persistence between containers
-using a disposable `/data` volume. The real SDK shutdown hooks are exercised;
-only connection/disconnection are stubbed. This is not a live Gladys end-to-end
-test. Since version 1.1.2, CI selects each matrix platform through
-`DOCKER_DEFAULT_PLATFORM`, checks the built image architecture, and runs both
-amd64 and arm64 with QEMU available for emulation. Native arm64 deployment
-validation remains an operator check on the target host.
+Build once on a native Docker host, then pass the local image and platform to
+the smoke test. For example, on Linux AMD64:
+
+```bash
+image="bitcoin-monitor-ci:local-$"
+trap 'docker image rm "$image"' EXIT
+docker buildx build --builder default --platform linux/amd64 --pull --no-cache --load \
+  --build-arg "GLADYS_INTEGRATION_MANIFEST=$(jq -c . gladys-assistant-integration.json)" \
+  --tag "$image" .
+node scripts/docker-smoke.mjs "$image" linux/amd64
+```
+
+The smoke test checks the image platform, user, embedded Gladys manifest and
+startup configuration. It tests the Dockerfile manifest guard with a mismatched
+manifest and runs the full npm suite within that image. Network-isolated,
+read-only fixtures verify UID 1000, the actual dumb-init entrypoint, SIGTERM,
+SIGINT, clean exit and state persistence on a disposable volume. They exercise
+the real SDK shutdown hooks with stubbed connection and disconnection.
 
 For each security update, verify the official Node 24 LTS advisory, inspect
 `docker buildx imagetools inspect node:<patch>-alpine`, and update the Dockerfile
@@ -257,14 +270,56 @@ the Docker build context. It is local disposable data, not a release artifact.
 
 ## Publishing
 
-1. Create a public GitHub repository and update the owner in `docker_image` and `cover_image` if it is not `Checconio`.
-2. Add the repository topic `gladys-assistant-integration`.
-3. Push `main`; ensure CI passes.
-4. Release tags use the plain `X.Y.Z` format, without a `v` prefix. For later releases, use **Actions → Release** with `patch`, `minor`, or `major` so all version fields are bumped together; the Build workflow publishes the matching version and `:latest` tags.
-5. Make the GHCR package public if the account defaults to private packages.
-6. Confirm that the versioned image has both `linux/amd64` and `linux/arm64` manifests.
-7. Run `npx github:GladysAssistant/integration-store .` again after the image is public.
-8. Wait for the hourly decentralized-store index, then check its `rejected.json` if the integration is absent.
+- A push to `main` builds both architectures. CI reuses successful PR
+  validations only when GitHub links the complete pushed range to a merged
+  internal PR and the integrated tree matches the tested PR head. Missing,
+  ambiguous or unsuccessful proof triggers validation. CI can skip a push
+  already superseded when it checks `main`. Only the current tip can update
+  the mutable `dev` tag.
+- Prepare the next stable version manually. Use
+  `npm version X.Y.Z --no-git-tag-version` to update the package and lockfile.
+  Set the Gladys manifest `version` to the same number and `docker_image` to
+  `ghcr.io/checconio-projects/gladys-bitcoin-monitor:X.Y.Z`. Review, validate
+  and integrate these changes. Create the plain `X.Y.Z` tag on that exact
+  commit and push it, then deliberately publish a stable GitHub Release for
+  the tag. Successful publication also updates `latest` if this release is
+  GitHub Latest. Verify the two platforms in the published index and matching
+  tag digests when `latest` was updated.
+- A Git tag alone leaves GHCR untouched. Stable releases and merges with
+  proven PR validation rebuild without rerunning the suites. The fresh build
+  can resolve different Alpine packages.
+
+Each architecture builds once, natively, with a pulled base and an uncached
+build. Publication jobs use Skopeo to stage the local images in GHCR by digest.
+A GitHub Actions concurrency group shared by all publications serializes
+public tag changes. The coordinator requires both digests, verifies the
+two-platform index and checks the live `main` tip or release/tag under that
+lock. Job-local Docker authentication uses `GITHUB_TOKEN`. The repository
+needs write access to the existing public GHCR destination, including
+permission to publish manifests by digest. CI checks anonymous read access
+before staging so it cannot implicitly create a private package.
+
+AMD64 stays on GitHub-hosted Ubuntu. A private Debian 13 runner may be enabled
+only after approval and verification that its runner group restricts this
+public repository to trusted workflows and excludes fork-controlled code.
+A future private runner needs a preinstalled Docker daemon, the default
+Buildx builder, Skopeo and jq with sufficient workspace/daemon capacity. CI
+currently uses GitHub-hosted native `ubuntu-24.04-arm` for ARM64. For the first
+internal PR after migration, check that the policy and JUnit steps and the
+native smoke steps for **both** platforms actually ran and succeeded.
+
+Migration verification covered the CI classifier, mocked registry publication
+and cleanup, the npm suite, lint, formatting, and a native AMD64 build and
+smoke test. The previous PR workflow took 75 seconds elapsed and 110 seconds
+across its jobs in [run 47787807209](https://github.com/Checconio-Projects/gladys-bitcoin-monitor/actions/runs/47787807209).
+The migrated workflow has no comparable run yet. Its first internal PR is
+needed to verify ARM64 and successful GitHub step results. Registry writes
+were simulated during migration verification.
+
+For Gladys catalog publication, rerun
+`npx github:GladysAssistant/integration-store .` once the stable image is
+available. Check the decentralized-store index and its `rejected.json` if
+the integration is absent.
 
 ## Privacy and security
 

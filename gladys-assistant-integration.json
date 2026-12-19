@@ -7,7 +7,7 @@
     "fr": "Surveillez les frais, la mempool, le réseau, le prix et le coût des transactions Bitcoin."
   },
   "version": "1.1.2",
-  "docker_image": "ghcr.io/checconio/gladys-bitcoin-monitor:1.1.2",
+  "docker_image": "ghcr.io/checconio-projects/gladys-bitcoin-monitor:1.1.2",
   "gladys_version": ">=5.1.0",
   "cover_image": "https://raw.githubusercontent.com/Checconio/gladys-bitcoin-monitor/main/cover.png",
   "categories": ["network", "services"],

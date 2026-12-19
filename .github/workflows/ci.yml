@@ -1,67 +1,143 @@
 name: CI
-
-on:
+"on":
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  release:
+    types: [published]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: bitcoin-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/checconio-projects/gladys-bitcoin-monitor
 
 jobs:
-  quality:
-    runs-on: ubuntu-latest
+  plan:
+    name: Validation plan and JUnit${{ github.event_name == 'pull_request' && format(' (PR {0})', github.event.pull_request.number) || '' }}
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      validate: ${{ steps.plan.outputs.validate }}
+      version: ${{ steps.plan.outputs.version }}
+      obsolete: ${{ steps.plan.outputs.obsolete }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: "24.22.1"
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Check formatting
-        run: npm run format:check
-      - name: Lint
-        run: npm run lint
-      - name: Test
+          package-manager-cache: false
+      - name: Classify event and verify revision
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: node .github/ci/ci.mjs
+      - name: Test CI policy
+        if: steps.plan.outputs.validate == 'true'
+        run: |
+          node --test .github/ci/ci.test.mjs
+          bash .github/ci/publish.test.sh
+      - name: Install, format and lint
+        if: steps.plan.outputs.validate == 'true'
+        run: |
+          npm ci
+          npm run format:check
+          npm run lint
+      - name: Run npm suite and write JUnit
+        if: steps.plan.outputs.validate == 'true'
         run: |
           mkdir -p reports/tests
           npm test -- --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=reports/tests/junit.xml
-      - name: Upload test report
+      - name: Upload JUnit
         if: always() && hashFiles('reports/tests/junit.xml') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: tests-unitaires-integration
+          name: tests-unitaires-integration-${{ github.run_attempt }}
           path: reports/tests/junit.xml
           retention-days: 1
           if-no-files-found: error
 
-  docker:
-    name: Docker build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      matrix:
-        platform: [linux/amd64, linux/arm64]
+      - name: Require an existing public GHCR destination
+        if: github.event_name != 'pull_request' && steps.plan.outputs.obsolete != 'true'
+        run: |
+          set -o pipefail
+          repository="${IMAGE#ghcr.io/}"
+          if ! token="$(curl --fail --silent --show-error --get https://ghcr.io/token \
+            --data-urlencode 'service=ghcr.io' --data-urlencode "scope=repository:$repository:pull" |
+            jq -er .token)" ||
+            ! curl --fail --silent --show-error --output /dev/null \
+              --header "Authorization: Bearer $token" "https://ghcr.io/v2/$repository/tags/list?n=1"; then
+            echo "::error::The configured GHCR package is not anonymously readable. Verify its public availability and repository access before publication."
+            exit 1
+          fi
+
+  verify:
+    name: PR validation
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.validate == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      validate: true
+      version: ${{ needs.plan.outputs.version }}
+
+  stage:
+    name: Stage native images
+    needs: plan
+    if: needs.plan.outputs.obsolete != 'true' && (github.event_name == 'push' || github.event_name == 'release')
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      validate: ${{ needs.plan.outputs.validate == 'true' }}
+      version: ${{ needs.plan.outputs.version }}
+      stage: true
+
+  publish:
+    name: Publish multiarchitecture index
+    needs: [plan, stage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-gladys-bitcoin-monitor
+      queue: max
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Set up QEMU
-        if: matrix.platform == 'linux/arm64'
-        uses: docker/setup-qemu-action@v3
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v6
         with:
-          node-version: "24.22.1"
-      - name: Build and verify isolated Docker runtime
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: Verify and publish the index
         env:
-          DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
-        run: node scripts/docker-smoke.mjs
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          AMD64: ${{ needs.stage.outputs.amd64 }}
+          ARM64: ${{ needs.stage.outputs.arm64 }}
+        run: bash .github/ci/publish.sh
