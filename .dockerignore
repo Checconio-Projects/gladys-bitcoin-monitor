@@ -7,4 +7,5 @@ test
 *.log
 .npm-cache
 reports
-scripts
+scripts/*
+!scripts/verify-docker-manifest.mjs
